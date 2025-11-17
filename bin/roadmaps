@@ -1,0 +1,195 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/../src/autoload.php';
+
+use BlackCat\Roadmaps\Config\RoadmapConfig;
+use BlackCat\Roadmaps\Exporter\PlanExporter;
+use BlackCat\Roadmaps\Integration\GlobalRoadmapStatus;
+use BlackCat\Roadmaps\Roadmap\RoadmapRegistry;
+use BlackCat\Roadmaps\Security\SecurityChecklist;
+use BlackCat\Roadmaps\Telemetry\TelemetryEmitter;
+
+[$options, $arguments] = parseOptions(array_slice($argv, 1));
+$command = $arguments[0] ?? 'plan:list';
+$configPath = $options['config'] ?? getenv('BLACKCAT_ROADMAPS_CONFIG') ?? __DIR__ . '/../config/example.roadmaps.php';
+
+try {
+    $config = RoadmapConfig::fromFile($configPath);
+    $registry = RoadmapRegistry::boot($config);
+    $status = GlobalRoadmapStatus::fromFile($config->globalRoadmapFile());
+    $telemetry = new TelemetryEmitter($config);
+    $security = new SecurityChecklist($config, $status);
+
+    match ($command) {
+        'plan:list' => commandPlanList($registry, $telemetry),
+        'plan:show' => commandPlanShow($registry, $status, $telemetry, $arguments[1] ?? usage('plan:show <plan-id>')),
+        'plan:export' => commandPlanExport($registry, $status, $config, $telemetry, $options['output'] ?? null),
+        'checks:run' => commandChecksRun($registry, $security, $telemetry),
+        'telemetry:tail' => commandTelemetryTail($telemetry),
+        'telemetry:metrics' => commandTelemetryMetrics($config),
+        'config:dump' => commandConfigDump($config),
+        default => usage("Unknown command {$command}"),
+    };
+} catch (Throwable $e) {
+    fwrite(STDERR, '[roadmaps] ' . $e->getMessage() . PHP_EOL);
+    exit(1);
+}
+
+exit(0);
+
+function usage(string $message = ''): string
+{
+    if ($message !== '') {
+        fwrite(STDERR, $message . PHP_EOL);
+    }
+
+    fwrite(STDERR, <<<TXT
+Usage: roadmaps [--config path] <command>
+Commands:
+  plan:list                    List configured roadmap plans
+  plan:show <id>               Show plan details and initiatives
+  plan:export [--output file]  Export NDJSON for observability/orchestrator
+  checks:run                   Run security/integration checklist
+  telemetry:tail               Tail recent telemetry events
+  telemetry:metrics            Print Prometheus counters
+  config:dump                  Dump resolved config paths
+TXT);
+
+    exit(1);
+}
+
+function commandPlanList(RoadmapRegistry $registry, TelemetryEmitter $telemetry): void
+{
+    $plans = $registry->all();
+    $telemetry->increment('plan_list');
+    $telemetry->record('plan_list', ['count' => count($plans)]);
+
+    foreach ($plans as $plan) {
+        printf(
+            "- %s\tStage %d\towners=%s\ttags=%s\n",
+            $plan->id(),
+            $plan->stage(),
+            implode(',', $plan->owners()),
+            implode(',', $plan->tags())
+        );
+    }
+}
+
+function commandPlanShow(RoadmapRegistry $registry, GlobalRoadmapStatus $status, TelemetryEmitter $telemetry, string $id): void
+{
+    $plan = $registry->get($id);
+    $telemetry->increment('plan_show');
+    $telemetry->record('plan_show', ['plan' => $plan->id()]);
+
+    $payload = $plan->toArray();
+    $payload['dependencies'] = array_map(
+        static function (string $repo) use ($status): array {
+            return [
+                'repo' => $repo,
+                'stage' => $status->stageOf($repo),
+                'status' => $status->statusOf($repo),
+                'notes' => $status->notesOf($repo),
+            ];
+        },
+        $plan->dependencies()
+    );
+
+    echo json_encode($payload, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . PHP_EOL;
+}
+
+function commandPlanExport(
+    RoadmapRegistry $registry,
+    GlobalRoadmapStatus $status,
+    RoadmapConfig $config,
+    TelemetryEmitter $telemetry,
+    ?string $output
+): void {
+    $exporter = new PlanExporter($registry, $status, $config);
+    $path = $exporter->export($output);
+    $telemetry->increment('plan_export');
+    $telemetry->record('plan_export', ['path' => $path]);
+    fwrite(STDOUT, "Exported roadmaps to {$path}\n");
+}
+
+function commandChecksRun(RoadmapRegistry $registry, SecurityChecklist $checklist, TelemetryEmitter $telemetry): void
+{
+    $violations = $checklist->run($registry);
+    if ($violations !== []) {
+        $telemetry->record('checks_failed', ['count' => count($violations)]);
+        foreach ($violations as $violation) {
+            fwrite(STDERR, "- {$violation}\n");
+        }
+        exit(2);
+    }
+
+    $telemetry->increment('checks_run');
+    $telemetry->record('checks_run', ['status' => 'ok']);
+    echo "All integration/security checks passed\n";
+}
+
+function commandTelemetryTail(TelemetryEmitter $telemetry): void
+{
+    $events = $telemetry->tailEvents();
+    foreach ($events as $event) {
+        echo json_encode($event, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . PHP_EOL;
+    }
+}
+
+function commandTelemetryMetrics(RoadmapConfig $config): void
+{
+    $file = $config->telemetryPrometheusFile();
+    if (!is_file($file)) {
+        fwrite(STDERR, "No metrics file found at {$file}\n");
+        exit(1);
+    }
+
+    echo file_get_contents($file);
+}
+
+function commandConfigDump(RoadmapConfig $config): void
+{
+    $payload = [
+        'docs_dir' => $config->docsDir(),
+        'export_file' => $config->exportFile(),
+        'global_roadmap_file' => $config->globalRoadmapFile(),
+        'telemetry_events' => $config->telemetryEventsFile(),
+        'telemetry_metrics' => $config->telemetryPrometheusFile(),
+        'repository_root' => $config->repositoryRoot(),
+    ];
+
+    echo json_encode($payload, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . PHP_EOL;
+}
+
+/**
+ * @param string[] $args
+ * @return array{array<string,string>,string[]}
+ */
+function parseOptions(array $args): array
+{
+    $options = [];
+    $positionals = [];
+
+    while ($args !== []) {
+        $arg = array_shift($args);
+        if ($arg === '--') {
+            $positionals = array_merge($positionals, $args);
+            break;
+        }
+
+        if (str_starts_with($arg, '--')) {
+            [$key, $value] = array_pad(explode('=', substr($arg, 2), 2), 2, null);
+            if ($value === null) {
+                $value = array_shift($args) ?? '1';
+            }
+            $options[$key] = $value;
+            continue;
+        }
+
+        $positionals[] = $arg;
+    }
+
+    return [$options, $positionals];
+}
